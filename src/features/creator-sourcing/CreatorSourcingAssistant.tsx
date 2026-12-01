@@ -1,3 +1,4 @@
+import type { InstagramProfile } from "./instagramProfile.server";
 import { useBlocker } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -1269,7 +1270,7 @@ export function CreatorSourcingAssistant() {
               <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">
                 {assistantPage === "easykol"
                   ? "Upload the EasyKOL export, filter the creators, generate contacts, then preview the exact columns you want to paste into a sourcing sheet."
-                : "Scrape TikTok with Billy's verified flow. Instagram and YouTube are best-effort browser imports when the page exposes enough creator data."}
+                : "Import TikTok and Instagram creators with public profile lookups, or collect YouTube creators from your browser."}
               </p>
             </div>
           </div>
@@ -1756,6 +1757,7 @@ function BillyScraperSystem({
   const [contactInfoByCreatorId, setContactInfoByCreatorId] = useState<Record<string, ContactInfo>>(
     {},
   );
+  const operationId = useRef(0);
   const [isEnrichingContacts, setIsEnrichingContacts] = useState(false);
   const [isEnrichmentMenuOpen, setIsEnrichmentMenuOpen] = useState(false);
   const [isScraping, setIsScraping] = useState(false);
@@ -1903,6 +1905,8 @@ function BillyScraperSystem({
         return;
       }
 
+      const currentOperation = ++operationId.current;
+      setIsEnrichingContacts(false);
       setIsScraping(true);
       setStatusMessage(
         `Importing ${payload.creators.length.toLocaleString()} creators from the extension...`,
@@ -1913,7 +1917,14 @@ function BillyScraperSystem({
 
       try {
         if (payload.platform !== "TikTok") {
-          const fallbackRows = createBillyRowsFromExtensionPayload(payload);
+          let fallbackRows = createBillyRowsFromExtensionPayload(payload);
+          let warnings = [`${payload.platform} imports use public browser data.`];
+          if (payload.platform === "Instagram") {
+            const refreshed = await refreshInstagramRows(fallbackRows, () => currentOperation === operationId.current);
+            fallbackRows = refreshed.rows;
+            warnings = refreshed.unavailable ? [`Instagram profile data was unavailable for ${refreshed.unavailable} creators. Collected data was kept.`] : [];
+          }
+          if (currentOperation !== operationId.current) return;
           loadBillyRows({
             headers: billyImportHeaders,
             rows: fallbackRows,
@@ -1921,9 +1932,7 @@ function BillyScraperSystem({
             sourceUrl: payload.sourceUrl,
             videosFound: payload.videosFound,
             duplicatesRemoved: Math.max(payload.creators.length - fallbackRows.length, 0),
-            warnings: [
-              `${payload.platform} imports use the zero-cost browser collector. Followers appear when the platform exposes them during the session; missing followers stay blank.`,
-            ],
+            warnings,
             verb: "Imported",
           });
           return;
@@ -1943,6 +1952,7 @@ function BillyScraperSystem({
           throw new Error(result.ok ? "Billy profile import failed." : result.error);
         }
 
+        if (currentOperation !== operationId.current) return;
         loadBillyRows({
           headers: result.headers,
           rows: result.rows,
@@ -1954,6 +1964,7 @@ function BillyScraperSystem({
           verb: "Imported",
         });
       } catch (error) {
+        if (currentOperation !== operationId.current) return;
         const fallbackRows = createBillyRowsFromExtensionPayload(payload);
         loadBillyRows({
           headers: billyImportHeaders,
@@ -1970,7 +1981,7 @@ function BillyScraperSystem({
           verb: "Imported",
         });
       } finally {
-        setIsScraping(false);
+        if (currentOperation === operationId.current) setIsScraping(false);
       }
     },
     [loadBillyRows],
@@ -1997,6 +2008,7 @@ function BillyScraperSystem({
       return;
     }
 
+    const currentOperation = ++operationId.current;
     setIsEnrichingContacts(true);
     setErrorMessage("");
     setCopyMessage("");
@@ -2026,29 +2038,42 @@ function BillyScraperSystem({
         await wait(160);
       }
 
-      const result = fillBlankContacts({
-        creators,
-        targetCreatorIds: new Set(filteredCreators.map((creator) => creator.id)),
-        headers,
-        columnMap,
-        mode,
-      });
+      if (currentOperation !== operationId.current) return;
+      const targetCreatorIds = new Set(filteredCreators.map(creator => creator.id));
+      const options = { creators, targetCreatorIds, headers, columnMap, mode };
+      let result = fillBlankContacts(options);
+      const contactsKey = ensureContactsColumn(headers, []).contactsHeader;
+      const missing = result.creators.filter(creator =>
+        targetCreatorIds.has(creator.id) && creator.data.Platform === "Instagram" &&
+        !stringValue(creator.data[contactsKey]).trim()
+      );
+      let unavailable = 0;
+      if (missing.length) {
+        setStatusMessage(`Checking ${missing.length} public Instagram profiles…`);
+        const refreshed = await refreshInstagramRows(missing.map(creator => creator.data), () => currentOperation === operationId.current);
+        if (currentOperation !== operationId.current) return;
+        unavailable = refreshed.unavailable;
+        const updates = new Map(missing.map((creator, index) => [creator.id, refreshed.rows[index]]));
+        result = fillBlankContacts({ ...options, creators: creators.map(creator =>
+          updates.has(creator.id) ? { ...creator, data: updates.get(creator.id)! } : creator
+        ) });
+      }
 
       setHeaders(result.headers);
       setCreators(result.creators);
       setContactInfoByCreatorId(result.contactInfoByCreatorId);
       setStatusMessage(
-        mode === "personal-emails"
+        (mode === "personal-emails"
           ? `Done. Added personal-provider emails to ${result.emailCount.toLocaleString()} blank Contacts cells. Existing Contacts values were preserved. No AI call used.`
           : mode === "all-emails"
             ? `Done. Added public emails to ${result.emailCount.toLocaleString()} blank Contacts cells. Existing Contacts values were preserved. No AI call used.`
-            : `Done. Copied ${result.bioCount.toLocaleString()} full bios into blank Contacts cells. Existing Contacts values were preserved. No AI call used.`,
+            : `Done. Copied ${result.bioCount.toLocaleString()} full bios into blank Contacts cells. Existing Contacts values were preserved. No AI call used.`) + (unavailable ? ` Instagram profile data unavailable for ${unavailable}.` : ""),
       );
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Contact enrichment failed.");
       setStatusMessage("");
     } finally {
-      setIsEnrichingContacts(false);
+      if (currentOperation === operationId.current) setIsEnrichingContacts(false);
     }
   }
 
@@ -2125,6 +2150,9 @@ function BillyScraperSystem({
   }
 
   function clearBillySession() {
+    ++operationId.current;
+    setIsScraping(false);
+    setIsEnrichingContacts(false);
     setHeaders([]);
     setCreators([]);
     setContactInfoByCreatorId({});
@@ -2323,7 +2351,7 @@ function BillyScraperSystem({
                   <ContactEnrichmentTooltip
                     content={
                       templateHasContacts
-                        ? "Choose whether Billy fills blank Contacts with personal-provider emails, all public emails, or the complete collected bio. Existing Contacts values are never overwritten. No AI or external API is used."
+                        ? "Choose personal emails, all public emails, or full bios. Billy checks public Instagram profiles when imported data leaves Contacts blank."
                         : disabledEnrichmentTooltip
                     }
                   >
@@ -2334,6 +2362,7 @@ function BillyScraperSystem({
                       onClick={() => setIsEnrichmentMenuOpen((current) => !current)}
                       disabled={
                         isEnrichingContacts ||
+                        isScraping ||
                         isProcessing ||
                         !activeProject ||
                         creators.length === 0 ||
@@ -2754,7 +2783,7 @@ function BillyExtensionSessionPanel({
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
               {report
                 ? "This data stays temporary on this Billy page until you switch pages, reload, or clear the session."
-                : "Open a TikTok source page, or try an Instagram/YouTube source page as best-effort, run Billy's Chrome extension, then send the session here."}
+                : "Open a TikTok, Instagram, or YouTube source page, run Billy's Chrome extension, then send the session here."}
             </p>
           </div>
           {isImporting ? (
@@ -4510,12 +4539,48 @@ function dedupeBillyExtensionCreators(creators: BillyExtensionCreator[]): BillyE
   return Array.from(creatorsByUsername.values());
 }
 
+async function refreshInstagramRows(rows: UploadedCreator["data"][], isCurrent: () => boolean) {
+  const handle = (row: UploadedCreator["data"]) => stringValue(row["@Username"]).replace(/^@/, "").toLowerCase();
+  const handles = [...new Set(rows.map(handle).filter(name => /^[a-z0-9._]{1,30}$/.test(name)))];
+  const profiles = new Map<string, InstagramProfile>();
+  for (let start = 0; start < handles.length && isCurrent(); start += 5) {
+    const usernames = handles.slice(start, start + 5);
+    try {
+      const response = await fetch("/api/sourcing/tiktok-profiles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platform: "Instagram", usernames }),
+      });
+      if (!response.ok) continue;
+      const result: { profiles: InstagramProfile[] } = await response.json();
+      for (const profile of result.profiles) profiles.set(profile.username.toLowerCase(), profile);
+    } catch {
+      // Keep collected data if a batch is unavailable.
+    }
+  }
+  return {
+    unavailable: rows.filter(row => !profiles.has(handle(row))).length,
+    rows: rows.map(row => {
+      const profile = profiles.get(handle(row));
+      if (!profile) return row;
+      return {
+        ...row,
+        Nickname: profile.nickname || row.Nickname,
+        Description: profile.bio || row.Description,
+        Email: [...new Set(extractEmailAddresses([row.Email, profile.email].filter(Boolean).join(" ")))].join(" "),
+        "Bio Link": profile.bioLink || row["Bio Link"],
+        Followers: profile.followers ?? row.Followers,
+      };
+    }),
+  };
+}
+
 function createBillyRowsFromExtensionPayload(
   payload: BillyExtensionPayload,
 ): Array<Record<string, string | number | boolean | null | undefined>> {
   return payload.creators.map((creator) => {
     const username = cleanBillyUsername(creator.username);
-    const description = creator.profileBio || creator.videoDescription || "";
+    const description = creator.profileBio || ((creator.platform ?? payload.platform) === "Instagram" ? "" : creator.videoDescription) || "";
     const platform = creator.platform ?? payload.platform ?? "TikTok";
     return {
       Nickname: username,

@@ -1,6 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 
+import { lookupInstagramProfile } from "@/features/creator-sourcing/instagramProfile.server";
+
+const instagramLookupSchema = z.object({
+  platform: z.literal("Instagram"),
+  usernames: z.array(z.string().regex(/^[a-z0-9._]{1,30}$/i)).min(1).max(5),
+});
+
 const tiktokProfileImportSchema = z.object({
   sourceLabel: z.string().max(500).optional(),
   sourceUrl: z.string().max(1000).optional(),
@@ -64,7 +71,13 @@ export const Route = createFileRoute("/api/sourcing/tiktok-profiles")({
     handlers: {
       POST: async ({ request }) => {
         try {
-          const body = tiktokProfileImportSchema.parse(await request.json());
+          const input = await request.json();
+          if (input?.platform === "Instagram") {
+            const { usernames } = instagramLookupSchema.parse(input);
+            const profiles = await Promise.all(usernames.map(lookupInstagramProfile));
+            return Response.json({ profiles: profiles.filter(Boolean) });
+          }
+          const body = tiktokProfileImportSchema.parse(input);
           const creators = dedupeImportedCreators(body.creators);
           const { rows, failedProfiles } = await enrichImportedCreators(
             creators,
@@ -97,7 +110,7 @@ export const Route = createFileRoute("/api/sourcing/tiktok-profiles")({
             return Response.json(
               {
                 ok: false,
-                error: "Invalid TikTok extension import.",
+                error: "Invalid creator profile request.",
                 details: error.flatten(),
               },
               { status: 400 },
